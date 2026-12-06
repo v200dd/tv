@@ -38,6 +38,14 @@ class SearchResult {
         _ => episodes.length > 1 ? 'tv' : 'movie',
       };
 
+  bool matchesPlayback(String title, {String? year, String? mediaType}) {
+    String normalize(String text) => text.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+    final expectedYear = year?.trim() ?? '';
+    return normalize(this.title) == normalize(title) &&
+        (expectedYear.isEmpty || this.year.trim().isEmpty || this.year.trim() == expectedYear) &&
+        (mediaType != 'tv' && mediaType != 'movie' || playbackType == mediaType);
+  }
+
   /// 从JSON创建SearchResult
   factory SearchResult.fromJson(Map<String, dynamic> json) {
     return SearchResult(

@@ -86,6 +86,80 @@ void main() {
     expect(uri.queryParameters['parentId'], 'library&1');
   });
 
+  test(
+      'player matches Emby candidates by title, year and type before loading details',
+      () async {
+    SharedPreferences.setMockInitialValues({'cookies': 'test=1'});
+    final requestedPaths = <String>[];
+    await http.runWithClient(() async {
+      final candidates = await EmbyService.playbackMatches('星 球',
+          year: '2026', mediaType: 'tv');
+      final candidate = candidates.single;
+      expect(candidate.id, 'right');
+      expect(candidate.source, 'emby_room');
+      expect(requestedPaths, ['/api/emby/sources', '/api/emby/search']);
+
+      final playable = await EmbyService.resolvePlaybackSource(candidate);
+      expect(playable.sourceName, 'Emby · 客厅');
+      expect(playable.playbackType, 'tv');
+      expect(playable.episodes.single, '/api/emby/play/token/file');
+      expect(requestedPaths.last, '/api/detail');
+    },
+        () => MockClient((request) async {
+              final uri = request.url;
+              requestedPaths.add(uri.path);
+              switch (uri.path) {
+                case '/api/emby/sources':
+                  return _json({
+                    'sources': [
+                      {'key': 'room', 'name': '客厅'}
+                    ]
+                  });
+                case '/api/emby/search':
+                  return _json({
+                    'videos': [
+                      {
+                        'id': 'right',
+                        'title': '星球',
+                        'year': '2026',
+                        'mediaType': 'tv'
+                      },
+                      {
+                        'id': 'remake',
+                        'title': '星球',
+                        'year': '2023',
+                        'mediaType': 'tv'
+                      },
+                      {
+                        'id': 'film',
+                        'title': '星球',
+                        'year': '2026',
+                        'mediaType': 'movie'
+                      },
+                      {
+                        'id': 'sequel',
+                        'title': '星球 2',
+                        'year': '2026',
+                        'mediaType': 'tv'
+                      },
+                    ]
+                  });
+                case '/api/detail':
+                  expect(uri.queryParameters,
+                      {'source': 'emby_room', 'id': 'right'});
+                  return _json({
+                    'source': 'emby_room',
+                    'source_name': '客厅',
+                    'id': 'right',
+                    'title': '星球',
+                    'episodes': ['/api/emby/play/token/file'],
+                  });
+                default:
+                  throw StateError('Unexpected route: ${uri.path}');
+              }
+            }));
+  });
+
   test('backend proxy is absolute and carries the login cookie', () {
     final request = EmbyService.mediaRequest('https://tv.example/',
         '/api/emby/play/proxy/video?itemId=1&embyKey=two', 'session=value');
@@ -135,3 +209,6 @@ void main() {
     expect(EmbyService.isSource('other_emby'), isFalse);
   });
 }
+
+http.Response _json(Object body) => http.Response(jsonEncode(body), 200,
+    headers: {'content-type': 'application/json; charset=utf-8'});

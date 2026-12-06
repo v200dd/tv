@@ -1296,6 +1296,14 @@ class _SearchScreenState extends State<SearchScreen>
                         year: year,
                       )));
         } else {
+          if (EmbyService.isSource(videoInfo.source)) {
+            for (final result in _searchResults) {
+              if (result.source == videoInfo.source && result.id == videoInfo.id) {
+                _openSearchResult(result);
+                return;
+              }
+            }
+          }
           // 非聚合卡片，传递完整信息
           Navigator.push(
               context,

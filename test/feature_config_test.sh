@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if ! grep -q "https://cf.motv.200996.xyz" \
   "$repo_root/lib/services/user_data_service.dart"; then
-  echo "default server URL is not configured"
+  echo "backup server URL is not configured"
   exit 1
 fi
 
@@ -26,7 +26,7 @@ if ! grep -q "domesticServerUrl" \
   exit 1
 fi
 
-if ! grep -q "切换国内地址" "$repo_root/lib/screens/login_screen.dart"; then
+if ! grep -q "切换国内线路" "$repo_root/lib/screens/login_screen.dart"; then
   echo "login screen must offer a one-tap domestic address switch"
   exit 1
 fi

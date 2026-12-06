@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
@@ -87,7 +88,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   DoubanMovieDetails? doubanDetails;
 
   // 所有源信息
-  List<SearchResult> allSources = [];
+  final _sources = ValueNotifier<List<SearchResult>>(const []);
+  List<SearchResult> get allSources => _sources.value;
+  set allSources(List<SearchResult> sources) => _sources.value = sources;
   // 所有源测速结果
   Map<String, SourceSpeed> allSourcesSpeed = {};
 
@@ -116,6 +119,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   // 换源相关状态
   final ScrollController _sourcesScrollController = ScrollController();
+  bool _isSwitchingSource = false;
 
   // 刷新相关状态
   bool _isRefreshing = false;
@@ -224,8 +228,22 @@ class _PlayerScreenState extends State<PlayerScreen>
         currentID.isNotEmpty &&
         !allSources.any((source) =>
             source.source == currentSource && source.id == currentID)) {
-      allSources = await fetchSourceDetail(currentSource, currentID);
+      final explicit = await fetchSourceDetail(currentSource, currentID);
       if (!_isActiveLoad(loadGeneration)) return;
+      allSources = [...explicit, ...allSources];
+    }
+    if (allSources.isEmpty && currentSource.isEmpty) {
+      try {
+        final candidates = await EmbyService.playbackMatches(
+          videoTitle,
+          year: widget.year,
+          mediaType: widget.stype,
+        );
+        if (!_isActiveLoad(loadGeneration)) return;
+        allSources = candidates;
+      } catch (_) {
+        if (!_isActiveLoad(loadGeneration)) return;
+      }
     }
     if (allSources.isEmpty) {
       if (!_showError) showError('未找到匹配结果');
@@ -253,11 +271,23 @@ class _PlayerScreenState extends State<PlayerScreen>
       currentDetail = await preferBestSource();
       if (!_isActiveLoad(loadGeneration)) return;
     }
+    if (EmbyService.isSource(currentDetail!.source) && currentDetail!.episodes.isEmpty) {
+      try {
+        final resolved = await EmbyService.resolvePlaybackSource(currentDetail!);
+        if (!_isActiveLoad(loadGeneration)) return;
+        currentDetail = resolved;
+        _replacePlaybackSource(resolved);
+      } catch (_) {
+        if (_isActiveLoad(loadGeneration)) showError('Emby 片源加载失败');
+        return;
+      }
+    }
     if (currentDetail!.episodes.isEmpty) {
       showError('该媒体没有可播放的剧集或视频链接');
       return;
     }
     setInfosByDetail(currentDetail!);
+    _loadAlternateSources(loadGeneration, currentDetail!);
 
     // 检查收藏状态
     _checkFavoriteStatus();
@@ -404,8 +434,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   Future<SearchResult> preferBestSource() async {
+    final speedTestSources = allSources.where((item) =>
+        item.episodes.isNotEmpty && !EmbyService.isSource(item.source)).toList();
+    if (speedTestSources.isEmpty) return allSources.first;
     final m3u8Service = M3U8Service();
-    final result = await m3u8Service.preferBestSource(allSources);
+    final result = await m3u8Service.preferBestSource(speedTestSources);
 
     // 更新测速结果
     final speedResults = result['allSourcesSpeed'] as Map<String, dynamic>;
@@ -953,61 +986,87 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  /// 切换视频源
-  void _switchSource(SearchResult newSource) async {
-    if (!mounted) return;
+  void _replacePlaybackSource(SearchResult resolved) {
+    allSources = [
+      for (final source in allSources)
+        if (source.source == resolved.source && source.id == resolved.id)
+          resolved
+        else
+          source,
+    ];
+  }
 
-    // 显示切换加载蒙版
+  void _loadAlternateSources(int generation, SearchResult playback) {
+    final mediaType = widget.stype ?? playback.playbackType;
+
+    Future<void> add(Future<List<SearchResult>> pending) async {
+      try {
+        final results = await pending;
+        if (!_isActiveLoad(generation) || results.isEmpty) return;
+        final keys = {for (final source in allSources) (source.source, source.id)};
+        final additions = results.where((source) => keys.add((source.source, source.id))).toList();
+        if (additions.isNotEmpty) {
+          setState(() => allSources = [...allSources, ...additions]);
+        }
+      } catch (_) {}
+    }
+
+    unawaited(add(EmbyService.playbackMatches(
+      playback.title,
+      year: playback.year,
+      mediaType: mediaType,
+    )));
+    if (EmbyService.isSource(playback.source)) {
+      unawaited(add(fetchSourcesData(playback.title, match: playback)));
+    }
+  }
+
+  Future<void> _switchSource(SearchResult candidate) async {
+    if (!mounted || _isSwitchingSource ||
+        (candidate.source == currentSource && candidate.id == currentID)) return;
+    _isSwitchingSource = true;
+    final generation = _loadGeneration;
     setState(() {
       _showSwitchLoadingOverlay = true;
       _switchLoadingMessage = '切换播放源...';
     });
 
-    // 保存当前播放进度
-    final currentProgress = currentPosition?.inSeconds ?? 0;
-    final currentEpisode = currentEpisodeIndex;
+    try {
+      final newSource = await EmbyService.resolvePlaybackSource(candidate);
+      if (!_isActiveLoad(generation)) return;
+      final sameEpisode = currentEpisodeIndex < newSource.episodes.length;
+      final episode = sameEpisode ? currentEpisodeIndex : 0;
+      final progress = sameEpisode ? currentPosition?.inSeconds ?? 0 : 0;
+      final oldSource = currentSource;
+      final oldID = currentID;
 
-    // 记录旧的源信息，用于删除播放记录
-    final oldSource = currentSource;
-    final oldID = currentID;
+      setState(() {
+        _replacePlaybackSource(newSource);
+        currentDetail = newSource;
+        currentEpisodeIndex = episode;
+        _isEpisodesReversed = false;
+        setInfosByDetail(newSource);
+      });
 
-    setState(() {
-      currentDetail = newSource;
-      currentSource = newSource.source;
-      currentID = newSource.id;
-      currentEpisodeIndex = currentEpisode; // 保持当前集数
-      totalEpisodes = newSource.episodes.length;
-      _isEpisodesReversed = false;
-    });
-
-    // 删除之前的播放记录（如果源发生了变化）
-    if (oldSource.isNotEmpty &&
-        oldID.isNotEmpty &&
-        (oldSource != newSource.source || oldID != newSource.id)) {
-      try {
-        await PageCacheService().deletePlayRecord(oldSource, oldID, context);
-        if (!mounted) return;
-        debugPrint('删除旧源播放记录: $oldSource+$oldID');
-      } catch (e) {
-        debugPrint('删除旧源播放记录失败: $e');
-        if (!mounted) return;
+      if (oldSource.isNotEmpty && oldID.isNotEmpty) {
+        try {
+          await PageCacheService().deletePlayRecord(oldSource, oldID, context);
+        } catch (error) {
+          debugPrint('删除旧源播放记录失败: $error');
+        }
+        if (!_isActiveLoad(generation)) return;
       }
+      _checkFavoriteStatus();
+      startPlay(episode, progress);
+    } catch (_) {
+      if (!_isActiveLoad(generation)) return;
+      setState(() => _showSwitchLoadingOverlay = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('片源加载失败，仍在使用当前片源')),
+      );
+    } finally {
+      _isSwitchingSource = false;
     }
-
-    // 更新视频信息
-    setInfosByDetail(newSource);
-
-    // 重新检查收藏状态（因为源和ID可能已改变）
-    _checkFavoriteStatus();
-
-    // 开始播放新源，使用当前播放器的进度
-    startPlay(currentEpisode, currentProgress);
-
-    // 延迟滚动到当前源，等待UI更新完成
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _scrollToCurrentSource();
-    });
   }
 
   /// 自动滚动到当前集数
@@ -2174,24 +2233,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                   )),
                   child: StatefulBuilder(
                     builder: (BuildContext context, StateSetter setState) {
-                      return PlayerSourcesPanel(
-                        theme: theme,
-                        sources: allSources,
-                        currentSource: currentSource,
-                        currentId: currentID,
-                        sourcesSpeed: allSourcesSpeed,
-                        onSourceTap: (source) {
-                          this.setState(() {
-                            _switchSource(source);
-                          });
-                          Navigator.pop(context);
-                        },
-                        onRefresh: () async {
-                          await _refreshSourcesSpeed(setState);
-                        },
-                        videoCover: videoCover,
-                        videoTitle: videoTitle,
-                      );
+                      return _sourcesPanel(context, theme, setState);
                     },
                   ),
                 ),
@@ -2223,24 +2265,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             return Container(
               height: panelHeight,
               width: double.infinity,
-              child: PlayerSourcesPanel(
-                theme: theme,
-                sources: allSources,
-                currentSource: currentSource,
-                currentId: currentID,
-                sourcesSpeed: allSourcesSpeed,
-                onSourceTap: (source) {
-                  this.setState(() {
-                    _switchSource(source);
-                  });
-                  Navigator.pop(context);
-                },
-                onRefresh: () async {
-                  await _refreshSourcesSpeed(setState);
-                },
-                videoCover: videoCover,
-                videoTitle: videoTitle,
-              ),
+              child: _sourcesPanel(context, theme, setState),
             );
           },
         );
@@ -2254,9 +2279,31 @@ class _PlayerScreenState extends State<PlayerScreen>
     });
   }
 
+  Widget _sourcesPanel(BuildContext panelContext, ThemeData theme, StateSetter refresh) {
+    return ValueListenableBuilder<List<SearchResult>>(
+      valueListenable: _sources,
+      builder: (context, sources, _) => PlayerSourcesPanel(
+        theme: theme,
+        sources: sources,
+        currentSource: currentSource,
+        currentId: currentID,
+        sourcesSpeed: allSourcesSpeed,
+        onSourceTap: (source) {
+          Navigator.pop(panelContext);
+          unawaited(_switchSource(source));
+        },
+        onRefresh: () => _refreshSourcesSpeed(refresh),
+        videoCover: videoCover,
+        videoTitle: videoTitle,
+      ),
+    );
+  }
+
   /// 刷新所有源的测速结果
   Future<void> _refreshSourcesSpeed([StateSetter? stateSetter]) async {
-    if (allSources.isEmpty) return;
+    final testable = allSources.where((source) =>
+        source.episodes.isNotEmpty && !EmbyService.isSource(source.source)).toList();
+    if (testable.isEmpty) return;
 
     final aSetState = stateSetter ?? setState;
 
@@ -2278,7 +2325,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 使用新的实时测速方法
       final m3u8Service = M3U8Service();
       await m3u8Service.testSourcesWithCallback(
-        allSources,
+        testable,
         (String sourceId, Map<String, dynamic> speedData) {
           // 每个源测速完成后立即更新
           allSourcesSpeed[sourceId] = SourceSpeed(
@@ -2533,7 +2580,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     // Emby details require the logged-in backend even with local search enabled.
     if (EmbyService.isSource(source)) {
       try {
-        return await EmbyService.detail(source, id);
+        return await EmbyService.detail(source, id, mediaType: widget.stype);
       } catch (error) {
         showError(error.toString());
         return [];
@@ -2549,7 +2596,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 搜索视频源数据（带过滤）
-  Future<List<SearchResult>> fetchSourcesData(String query) async {
+  Future<List<SearchResult>> fetchSourcesData(String query, {SearchResult? match}) async {
     // 检查是否启用本地搜索
     final isLocalSearch = await UserDataService.getLocalSearch();
     final isLocalMode = await UserDataService.getIsLocalMode();
@@ -2563,28 +2610,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       results = await ApiService.fetchSourcesData(query);
     }
 
-    // 直接在这里展开过滤逻辑
-    return results.where((result) {
-      // 标题匹配检查
-      final titleMatch = result.title.replaceAll(' ', '').toLowerCase() ==
-          (widget.title.replaceAll(' ', '').toLowerCase());
-
-      // 年份匹配检查
-      final yearMatch = widget.year == null ||
-          result.year.toLowerCase() == widget.year!.toLowerCase();
-
-      // 类型匹配检查
-      bool typeMatch = true;
-      if (widget.stype != null) {
-        if (widget.stype == 'tv') {
-          typeMatch = result.episodes.length > 1;
-        } else if (widget.stype == 'movie') {
-          typeMatch = result.episodes.length == 1;
-        }
-      }
-
-      return titleMatch && yearMatch && typeMatch;
-    }).toList();
+    return results.where((result) => result.matchesPlayback(
+      match?.title ?? widget.title,
+      year: match?.year ?? widget.year,
+      mediaType: widget.stype ?? match?.playbackType,
+    )).toList();
   }
 
   @override
@@ -2631,6 +2661,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 释放滚动控制器
     _episodesScrollController.dispose();
     _sourcesScrollController.dispose();
+    _sources.dispose();
     // 释放动画控制器
     _refreshAnimationController.dispose();
     _loadingAnimationController.dispose();

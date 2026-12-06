@@ -28,7 +28,8 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _showServerUrlField = false;
 
   /// 当前是否在使用国内线路。只影响内置地址，不把地址显示到界面上。
-  bool _isDomesticServer = false;
+  bool _isDomesticServer = true;
+  bool _isSwitchingLine = false;
   bool _isLoading = false;
   bool _isFormValid = false;
 
@@ -45,13 +46,14 @@ class _LoginScreenState extends State<LoginScreen> {
     if (!mounted) return;
     // 只回填用户自己填过的地址；默认地址永不显示，留空即代表使用默认。
     final saved = userData['serverUrl']?.trim() ?? '';
-    final isBuiltIn =
-        saved.isEmpty ||
-        saved == UserDataService.defaultServerUrl ||
+    final isBuiltIn = saved.isEmpty ||
+        saved == UserDataService.cloudflareServerUrl ||
         saved == UserDataService.domesticServerUrl;
-    _serverUrlController.text = isBuiltIn ? '' : saved;
-    _isDomesticServer = saved == UserDataService.domesticServerUrl;
-    _showServerUrlField = _serverUrlController.text.isNotEmpty;
+    setState(() {
+      _serverUrlController.text = isBuiltIn ? '' : saved;
+      _isDomesticServer = saved != UserDataService.cloudflareServerUrl;
+      _showServerUrlField = !isBuiltIn;
+    });
     _usernameController.text = userData['username'] ?? '';
     _passwordController.text = userData['password'] ?? '';
     _validateForm();
@@ -63,27 +65,36 @@ class _LoginScreenState extends State<LoginScreen> {
     if (entered.isNotEmpty) return _normalizeServerUrl(entered);
     return _isDomesticServer
         ? UserDataService.domesticServerUrl
-        : UserDataService.defaultServerUrl;
+        : UserDataService.cloudflareServerUrl;
   }
 
   /// 一键切换国内 / 默认线路。界面上不出现具体地址，点完立即生效并持久化。
   Future<void> _toggleServerLine() async {
+    if (_isSwitchingLine || _isLoading) return;
     final next = !_isDomesticServer;
     final target = next
         ? UserDataService.domesticServerUrl
-        : UserDataService.defaultServerUrl;
-    await UserDataService.saveServerUrl(target);
-    if (!mounted) return;
-    setState(() {
-      _isDomesticServer = next;
-      // 切线路时清掉手填地址，避免手填地址盖住刚选好的线路。
-      _serverUrlController.clear();
-      _showServerUrlField = false;
-    });
-    _showToast(
-      next ? '已切换到国内地址' : '已切换到默认地址',
-      next ? const Color(0xFF27ae60) : const Color(0xFF2c3e50),
-    );
+        : UserDataService.cloudflareServerUrl;
+    setState(() => _isSwitchingLine = true);
+    try {
+      await UserDataService.saveServerUrl(target);
+      if (!mounted) return;
+      FocusScope.of(context).unfocus();
+      setState(() {
+        _isDomesticServer = next;
+        _serverUrlController.clear();
+        _showServerUrlField = false;
+      });
+      _showToast(
+        next ? '已切换到国内线路' : '已切换到备用线路',
+        const Color(0xFF2c3e50),
+        fixed: true,
+      );
+    } catch (_) {
+      _showToast('线路切换失败', const Color(0xFFe74c3c), fixed: true);
+    } finally {
+      if (mounted) setState(() => _isSwitchingLine = false);
+    }
   }
 
   void _validateForm() {
@@ -107,25 +118,32 @@ class _LoginScreenState extends State<LoginScreen> {
     return setCookieHeader.split(';').first.trim();
   }
 
-  void _showToast(String message, Color backgroundColor) {
+  void _showToast(String message, Color backgroundColor, {bool fixed = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.removeCurrentSnackBar();
+    messenger.showSnackBar(
       SnackBar(
         content: Text(
           message,
           style: FontUtils.poppins(color: Colors.white, fontSize: 14),
         ),
         backgroundColor: backgroundColor,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        margin: const EdgeInsets.all(16),
+        behavior: fixed ? SnackBarBehavior.fixed : SnackBarBehavior.floating,
+        shape: fixed
+            ? null
+            : RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        margin: fixed ? null : const EdgeInsets.all(16),
         duration: const Duration(seconds: 3),
       ),
     );
   }
 
   Future<void> _handleLogin() async {
-    if (_isLoading || !_isFormValid || !_formKey.currentState!.validate()) {
+    if (_isLoading ||
+        _isSwitchingLine ||
+        !_isFormValid ||
+        !_formKey.currentState!.validate()) {
       return;
     }
 
@@ -302,7 +320,9 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
               const SizedBox(height: 32),
               ElevatedButton(
-                onPressed: (_isLoading || !_isFormValid) ? null : _handleLogin,
+                onPressed: (_isLoading || _isSwitchingLine || !_isFormValid)
+                    ? null
+                    : _handleLogin,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: _isFormValid && !_isLoading
                       ? const Color(0xFF2c3e50)
@@ -336,29 +356,21 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
               ),
               const SizedBox(height: 12),
-              // 「切换国内地址」：按钮上只写线路名，不显示具体地址；
-              // 点一下自动切到国内线路，再点一下切回默认线路。
               Align(
                 alignment: Alignment.center,
                 child: TextButton.icon(
-                  onPressed: _isLoading ? null : _toggleServerLine,
+                  onPressed:
+                      _isLoading || _isSwitchingLine ? null : _toggleServerLine,
                   style: TextButton.styleFrom(
-                    foregroundColor: _isDomesticServer
-                        ? const Color(0xFF27ae60)
-                        : const Color(0xFF3498db),
+                    foregroundColor: const Color(0xFF3498db),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 8,
                     ),
                   ),
-                  icon: Icon(
-                    _isDomesticServer
-                        ? Icons.check_circle_outline
-                        : Icons.swap_horiz,
-                    size: 16,
-                  ),
+                  icon: const Icon(Icons.swap_horiz, size: 16),
                   label: Text(
-                    _isDomesticServer ? '已切换国内地址 · 点此切回' : '切换国内地址',
+                    _isDomesticServer ? '切换备用线路' : '切换国内线路',
                     style: FontUtils.poppins(fontSize: 13),
                   ),
                 ),
