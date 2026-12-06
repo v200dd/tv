@@ -33,6 +33,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.47.9'
           cache: true
 
       # 项目在 android/app/build.gradle.kts 里钉了 NDK 版本，runner 预装的 SDK 里没有，
