@@ -1,8 +1,77 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:selene/models/aggregated_search_result.dart';
 import 'package:selene/services/emby_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+      'home search queries authenticated Emby sources even with local search enabled',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'server_url': 'https://tv.example/',
+      'cookies': 'session=value',
+      'local_search': true,
+    });
+    final requests = <Uri>[];
+    final response = await http.runWithClient(
+      () => EmbyService.search(' 星球 & 太空 '),
+      () => MockClient((request) async {
+        expect(request.url.host, 'tv.example');
+        expect(request.headers['cookie'], 'session=value');
+        requests.add(request.url);
+        if (request.url.path == '/api/emby/sources') {
+          return http.Response(
+              '''{"sources":[{"key":"main / 中文","name":"客厅"},
+            {"key":"backup","name":"备份"},{"key":"broken","name":"故障"}]}''',
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'});
+        }
+        expect(request.url.path, '/api/emby/search');
+        expect(request.url.queryParameters['keyword'], '星球 & 太空');
+        final key = request.url.queryParameters['embyKey'];
+        if (key == 'broken') return http.Response('{"error":"offline"}', 500);
+        return http.Response(
+            jsonEncode({
+              'videos': [
+                {'id': 42, 'title': '星球', 'year': 2026, 'mediaType': 'tv'},
+                {'title': 'missing ID'},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'});
+      }),
+    );
+    expect(requests.skip(1).map((uri) => uri.queryParameters['embyKey']),
+        unorderedEquals(['main / 中文', 'backup', 'broken']));
+    expect(response.failedSources, 1);
+    expect(response.results.map((result) => result.source),
+        unorderedEquals(['emby_main / 中文', 'emby_backup']));
+    final result = response.results
+        .firstWhere((result) => result.source == 'emby_main / 中文');
+    expect(result.id, '42');
+    expect(result.title, '星球');
+    expect(result.sourceName, 'Emby · 客厅');
+    expect(result.episodes, isEmpty);
+    expect(result.playbackType, 'tv');
+    expect(AggregatedSearchResult.generateKey(result), '星球_2026_tv');
+  });
+
+  test('local mode and signed-out searches do not call Emby', () async {
+    await http.runWithClient(() async {
+      SharedPreferences.setMockInitialValues(
+          {'is_local_mode': true, 'cookies': 'session=value'});
+      expect((await EmbyService.search('test')).results, isEmpty);
+      SharedPreferences.setMockInitialValues({});
+      expect((await EmbyService.search('test')).results, isEmpty);
+    }, () => MockClient((_) async => throw StateError('Unexpected request')));
+  });
+
   test('list query preserves source key and parent independently of pageSize',
       () {
     final uri = EmbyService.apiUri('https://tv.example/', '/api/emby/list', {
@@ -55,7 +124,8 @@ void main() {
             http.Response('<html>error</html>', 502)),
         throwsException);
     expect(
-        () => EmbyService.decodeResponse(http.Response('{"error":"not logged in"}', 401)),
+        () => EmbyService.decodeResponse(
+            http.Response('{"error":"not logged in"}', 401)),
         throwsException);
   });
 

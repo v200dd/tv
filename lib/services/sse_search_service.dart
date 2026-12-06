@@ -11,15 +11,17 @@ import 'local_mode_storage_service.dart';
 /// SSE 搜索服务
 class SSESearchService {
   http.Client? _client;
-  StreamSubscription? _subscription;
-  StreamController<List<SearchResult>>? _incrementalResultsController;
-  StreamController<String>? _errorController;
-  StreamController<SearchProgress>? _progressController;
+  StreamSubscription<String>? _subscription;
+  StreamController<List<SearchResult>>? _incrementalResultsController =
+      StreamController<List<SearchResult>>.broadcast();
+  StreamController<String>? _errorController =
+      StreamController<String>.broadcast();
+  StreamController<SearchProgress>? _progressController =
+      StreamController<SearchProgress>.broadcast();
 
   bool _isConnected = false;
   String? _currentQuery;
   final Map<String, String> _sourceErrors = {};
-  String _buffer = ''; // 用于缓冲不完整的 UTF-8 字符
   int _completedSources = 0; // 跟踪完成的源数量
   int _totalSources = 0; // 总源数量
   Timer? _timeoutTimer; // 超时定时器
@@ -52,6 +54,7 @@ class SSESearchService {
       final allResources = isLocalMode
           ? await LocalModeStorageService.getSearchSources()
           : await ApiService.getSearchResources();
+      if (!_isConnected) return;
 
       // 过滤掉被禁用的资源
       final resources =
@@ -59,7 +62,7 @@ class SSESearchService {
 
       if (resources.isEmpty) {
         _errorController?.add('没有可用的搜索资源');
-        _isConnected = false;
+        _closeConnection();
         return;
       }
 
@@ -80,6 +83,7 @@ class SSESearchService {
 
       // 等待所有搜索完成
       await Future.wait(searchFutures);
+      if (!_isConnected) return;
 
       // 发送完成事件
       _progressController?.add(SearchProgress(
@@ -89,10 +93,10 @@ class SSESearchService {
         isComplete: true,
       ));
 
-      _isConnected = false;
+      _closeConnection();
     } catch (e) {
       _errorController?.add('本地搜索异常: ${e.toString()}');
-      _isConnected = false;
+      _closeConnection();
     }
   }
 
@@ -103,6 +107,7 @@ class SSESearchService {
       // 调用 searchFromApi 并设置 20 秒超时
       final results = await DownstreamService.searchFromApi(resource, query)
           .timeout(const Duration(seconds: 20));
+      if (!_isConnected) return;
 
       // 增加完成计数
       _completedSources++;
@@ -120,6 +125,7 @@ class SSESearchService {
         isComplete: false,
       ));
     } on TimeoutException {
+      if (!_isConnected) return;
       // 超时处理
       _completedSources++;
       _sourceErrors[resource.key] = '搜索超时（20秒）';
@@ -133,6 +139,7 @@ class SSESearchService {
         error: '搜索超时（20秒）',
       ));
     } catch (e) {
+      if (!_isConnected) return;
       // 其他错误处理
       _completedSources++;
       _sourceErrors[resource.key] = e.toString();
@@ -154,25 +161,13 @@ class SSESearchService {
       throw Exception('搜索查询不能为空');
     }
 
-    // 如果已有连接，先关闭
-    if (_isConnected) {
-      await stopSearch();
+    if (_currentQuery != null || _progressController == null) {
+      throw StateError('每次搜索需要新的会话');
     }
-
-    // 关闭之前的流控制器
-    await _incrementalResultsController?.close();
-    await _errorController?.close();
-    await _progressController?.close();
 
     _currentQuery = query.trim();
     _sourceErrors.clear();
     _completedSources = 0;
-
-    // 初始化流控制器
-    _incrementalResultsController =
-        StreamController<List<SearchResult>>.broadcast();
-    _errorController = StreamController<String>.broadcast();
-    _progressController = StreamController<SearchProgress>.broadcast();
 
     _isConnected = true;
 
@@ -185,12 +180,14 @@ class SSESearchService {
 
     // 检查是否启用本地搜索或本地模式
     final isLocalMode = await UserDataService.getIsLocalMode();
+    if (!_isConnected) return;
     if (isLocalMode) {
       localSearch(query);
       return;
     }
 
     final isLocalSearch = await UserDataService.getLocalSearch();
+    if (!_isConnected) return;
     if (isLocalSearch) {
       localSearch(query);
       return;
@@ -200,6 +197,7 @@ class SSESearchService {
       // 获取服务器地址和认证信息
       final baseUrl = await UserDataService.getServerUrl();
       final cookies = await UserDataService.getCookies();
+      if (!_isConnected) return;
 
       if (baseUrl == null) {
         throw Exception('服务器地址未配置，请先登录');
@@ -227,80 +225,35 @@ class SSESearchService {
         'Cookie': cookies,
       });
 
-      _subscription = _client!.send(request).asStream().listen(
-        _handleSSEResponse,
-        onError: (error) {
-          // 静默处理连接关闭错误，不显示给用户
-          final errorString = error.toString().toLowerCase();
-          if (errorString.contains('connection closed') ||
-              errorString.contains('clientexception') ||
-              errorString.contains('connection terminated')) {
-            // 连接被关闭，这是正常情况，静默处理
-            return;
-          }
-          _handleError(error);
-        },
-        onDone: _handleDone,
-      );
+      final response = await _client!.send(request);
+      if (_isConnected) _handleSSEResponse(response);
     } catch (e) {
-      _isConnected = false;
-
-      // 检查是否是连接关闭错误，如果是则静默处理
-      final errorString = e.toString().toLowerCase();
-      if (errorString.contains('connection closed') ||
-          errorString.contains('clientexception') ||
-          errorString.contains('connection terminated')) {
-        // 连接被关闭，这是正常情况，静默处理
-        return;
-      }
-
-      _errorController?.add('连接失败: ${e.toString()}');
-      rethrow;
+      if (_isConnected) _handleError(e);
     }
   }
 
   /// 处理 SSE 响应
-  void _handleSSEResponse(http.StreamedResponse response) async {
+  void _handleSSEResponse(http.StreamedResponse response) {
     if (response.statusCode != 200) {
       _errorController?.add('SSE 连接失败: ${response.statusCode}');
+      _closeConnection();
       return;
     }
 
-    // 重置缓冲区
-    _buffer = '';
-
-    // 使用流式 UTF-8 解码器，自动处理跨 chunk 的多字节字符
-    final utf8Decoder = const Utf8Decoder(allowMalformed: false);
-
-    // 流式处理 SSE 数据
-    await for (final chunk in response.stream.transform(utf8Decoder)) {
-      try {
-        // 将新数据添加到缓冲区
-        _buffer += chunk;
-
-        // 按行分割并处理
-        final lines = _buffer.split('\n');
-
-        // 保留最后一行（可能不完整）
-        if (lines.isNotEmpty) {
-          _buffer = lines.last;
-          lines.removeLast();
+    _subscription = response.stream
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+      (line) {
+        if (_isConnected && line.startsWith('data: ')) {
+          _handleSSEData(line.substring(6));
         }
-
-        for (final line in lines) {
-          if (line.trim().isEmpty) continue;
-
-          // SSE 格式: data: {...}
-          if (line.startsWith('data: ')) {
-            final jsonStr = line.substring(6); // 移除 'data: ' 前缀
-            _handleSSEData(jsonStr);
-          }
-        }
-      } catch (e) {
-        // 如果解码失败，尝试跳过这个块
-        continue;
-      }
-    }
+      },
+      onError: _handleError,
+      onDone: () {
+        if (_isConnected) _finishSearch();
+      },
+    );
   }
 
   /// 处理 SSE 数据
@@ -321,7 +274,7 @@ class SSESearchService {
           _handleSourceErrorEvent(event as SearchSourceErrorEvent);
           break;
         case SearchEventType.complete:
-          _handleCompleteEvent(event as SearchCompleteEvent);
+          _finishSearch();
           break;
       }
     } catch (e) {
@@ -376,7 +329,7 @@ class SSESearchService {
   }
 
   /// 处理完成事件
-  void _handleCompleteEvent(SearchCompleteEvent event) {
+  void _finishSearch() {
     // 如果完成源数小于总源数，说明有些源没有发送结果事件
     // 将完成源数设置为总源数
     if (_completedSources < _totalSources) {
@@ -426,49 +379,28 @@ class SSESearchService {
 
   /// 处理 SSE 错误
   void _handleError(error) {
-    _isConnected = false;
-
-    // 检查是否是连接关闭错误，如果是则忽略
-    final errorString = error.toString().toLowerCase();
-    if (errorString.contains('connection closed') ||
-        errorString.contains('clientexception') ||
-        errorString.contains('connection terminated')) {
-      // 连接被关闭，这是正常情况，不显示错误
-      print('搜索连接已关闭: ${error.toString()}');
-      return;
-    }
-
-    // 其他错误才显示给用户
+    if (!_isConnected) return;
     _errorController?.add('SSE 错误: ${error.toString()}');
-  }
-
-  /// 处理 SSE 关闭
-  void _handleDone() {
-    _isConnected = false;
+    _finishSearch();
   }
 
   /// 停止搜索
   Future<void> stopSearch() async {
-    await _subscription?.cancel();
+    final subscription = _subscription;
     _subscription = null;
-
-    _timeoutTimer?.cancel();
-    _timeoutTimer = null;
-
-    _client?.close();
-    _client = null;
-
-    _isConnected = false;
+    _closeConnection();
     _currentQuery = null;
-
-    // 关闭流控制器
-    await _incrementalResultsController?.close();
-    await _errorController?.close();
-    await _progressController?.close();
-
+    final results = _incrementalResultsController;
+    final errors = _errorController;
+    final progress = _progressController;
     _incrementalResultsController = null;
     _errorController = null;
     _progressController = null;
+
+    await subscription?.cancel();
+    await results?.close();
+    await errors?.close();
+    await progress?.close();
   }
 
   /// 获取源错误信息

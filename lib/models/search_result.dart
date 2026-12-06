@@ -14,6 +14,7 @@ class SearchResult {
   final String? desc;
   final String? typeName;
   final int? doubanId;
+  final String? mediaType;
 
   SearchResult({
     required this.id,
@@ -28,7 +29,14 @@ class SearchResult {
     this.desc,
     this.typeName,
     this.doubanId,
+    this.mediaType,
   });
+
+  String get playbackType => switch (mediaType) {
+        'tv' => 'tv',
+        'movie' => 'movie',
+        _ => episodes.length > 1 ? 'tv' : 'movie',
+      };
 
   /// 从JSON创建SearchResult
   factory SearchResult.fromJson(Map<String, dynamic> json) {
@@ -49,6 +57,7 @@ class SearchResult {
       desc: json['desc'],
       typeName: json['type_name'],
       doubanId: json['douban_id'],
+      mediaType: json['mediaType']?.toString(),
     );
   }
 
@@ -67,6 +76,7 @@ class SearchResult {
       'desc': desc,
       'type_name': typeName,
       'douban_id': doubanId,
+      if (mediaType != null) 'mediaType': mediaType,
     };
   }
 

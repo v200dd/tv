@@ -64,11 +64,7 @@ class _SearchResultAggGridState extends State<SearchResultAggGrid>
     final newOrderedKeys = <String>[];
     
     for (final result in widget.results) {
-      final key = AggregatedSearchResult.generateKey(
-        result.title, 
-        result.year, 
-        result.episodes.length
-      );
+      final key = AggregatedSearchResult.generateKey(result);
       
       if (newAggregatedResults.containsKey(key)) {
         // 已存在，添加到现有聚合结果中

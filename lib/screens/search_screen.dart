@@ -5,7 +5,9 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 import '../services/page_cache_service.dart';
 import '../services/theme_service.dart';
+import '../services/emby_service.dart';
 import '../services/sse_search_service.dart';
+import '../models/aggregated_search_result.dart';
 import '../models/search_result.dart';
 import '../models/video_info.dart';
 import '../widgets/video_menu_bottom_sheet.dart';
@@ -38,7 +40,11 @@ class _SearchScreenState extends State<SearchScreen>
   final ScrollController _scrollController = ScrollController();
   String _searchQuery = '';
   List<String> _searchHistory = [];
-  List<SearchResult> _searchResults = [];
+  final List<SearchResult> _searchResults = [];
+  final _resultKeys = <(String, String)>{};
+  int _searchRequest = 0;
+  bool _isSearchingEmby = false;
+  String? _embySearchError;
   bool _hasSearched = false;
   bool _hasReceivedStart = false; // 是否已收到start消息
   String? _searchError;
@@ -64,7 +70,7 @@ class _SearchScreenState extends State<SearchScreen>
   bool _isYearSortHovered = false;
   bool _isClearHistoryButtonHovered = false;
 
-  late SSESearchService _searchService;
+  SSESearchService? _searchService;
   StreamSubscription<List<SearchResult>>? _incrementalResultsSubscription;
   StreamSubscription<SearchProgress>? _progressSubscription;
   StreamSubscription<String>? _errorSubscription;
@@ -122,8 +128,6 @@ class _SearchScreenState extends State<SearchScreen>
   void initState() {
     super.initState();
 
-    _searchService = SSESearchService();
-    _setupSearchListeners();
     _loadSearchHistory();
 
     // 初始化删除动画控制器
@@ -156,13 +160,13 @@ class _SearchScreenState extends State<SearchScreen>
     _progressSubscription?.cancel();
     _errorSubscription?.cancel();
     _updateTimer?.cancel();
-    _searchService.dispose();
+    _searchService?.dispose();
     _deleteAnimationController?.dispose();
     super.dispose();
   }
 
   /// 设置搜索监听器
-  void _setupSearchListeners() {
+  void _setupSearchListeners(SSESearchService searchService) {
     // 取消之前的监听器
     _incrementalResultsSubscription?.cancel();
     _progressSubscription?.cancel();
@@ -170,10 +174,10 @@ class _SearchScreenState extends State<SearchScreen>
 
     // 监听增量搜索结果
     _incrementalResultsSubscription =
-        _searchService.incrementalResultsStream.listen((incrementalResults) {
+        searchService.incrementalResultsStream.listen((incrementalResults) {
       if (mounted && incrementalResults.isNotEmpty) {
         // 将增量结果添加到现有结果列表中
-        _searchResults.addAll(incrementalResults);
+        _addSearchResults(incrementalResults);
 
         // 使用防抖机制，避免过于频繁的UI更新，同时确保用户交互不受影响
         _updateTimer?.cancel();
@@ -193,7 +197,7 @@ class _SearchScreenState extends State<SearchScreen>
     });
 
     // 监听搜索进度
-    _progressSubscription = _searchService.progressStream.listen((progress) {
+    _progressSubscription = searchService.progressStream.listen((progress) {
       if (mounted) {
         setState(() {
           _searchProgress = progress;
@@ -203,7 +207,7 @@ class _SearchScreenState extends State<SearchScreen>
     });
 
     // 监听搜索错误
-    _errorSubscription = _searchService.errorStream.listen((error) {
+    _errorSubscription = searchService.errorStream.listen((error) {
       if (mounted) {
         // 检查是否是连接关闭错误，如果是则忽略
         final errorString = error.toLowerCase();
@@ -219,6 +223,32 @@ class _SearchScreenState extends State<SearchScreen>
         });
       }
     });
+  }
+
+  void _addSearchResults(List<SearchResult> results) {
+    _searchResults.addAll(results.where(
+      (result) => _resultKeys.add((result.source, result.id)),
+    ));
+  }
+
+  Future<void> _searchEmby(String query, int request) async {
+    try {
+      final response = await EmbyService.search(query);
+      if (!mounted || request != _searchRequest) return;
+      setState(() {
+        _addSearchResults(response.results);
+        _isSearchingEmby = false;
+        if (response.failedSources > 0) {
+          _embySearchError = '${response.failedSources} 个 Emby 片源搜索失败';
+        }
+      });
+    } catch (_) {
+      if (!mounted || request != _searchRequest) return;
+      setState(() {
+        _isSearchingEmby = false;
+        _embySearchError = 'Emby 片源加载失败';
+      });
+    }
   }
 
   Future<void> _loadSearchHistory() async {
@@ -481,14 +511,23 @@ class _SearchScreenState extends State<SearchScreen>
   }
 
   void _performSearch(String query) async {
-    if (query.trim().isEmpty) return;
+    final keyword = query.trim();
+    if (keyword.isEmpty) return;
+    final request = ++_searchRequest;
+    _searchService?.dispose();
+    final searchService = SSESearchService();
+    _searchService = searchService;
+    _setupSearchListeners(searchService);
 
     setState(() {
-      _searchQuery = query.trim();
+      _searchQuery = keyword;
       _hasSearched = true;
       _hasReceivedStart = false; // 重置start状态
       _searchError = null;
       _searchResults.clear();
+      _resultKeys.clear();
+      _isSearchingEmby = true;
+      _embySearchError = null;
       _searchProgress = null; // 清空进度信息
       _useAggregatedView = true; // 默认开启聚合
       // 重置筛选和排序
@@ -504,14 +543,12 @@ class _SearchScreenState extends State<SearchScreen>
     // 搜索框失焦
     _searchFocusNode.unfocus();
 
+    unawaited(_searchEmby(keyword, request));
     try {
       // 开始 SSE 搜索
-      await _searchService.startSearch(_searchQuery);
-
-      // 重新设置监听器，确保流控制器已初始化
-      _setupSearchListeners();
+      await searchService.startSearch(keyword);
     } catch (e) {
-      if (mounted) {
+      if (mounted && request == _searchRequest) {
         // 检查是否是连接关闭错误，如果是则忽略
         final errorString = e.toString().toLowerCase();
         if (errorString.contains('connection closed') ||
@@ -584,15 +621,20 @@ class _SearchScreenState extends State<SearchScreen>
             _performSearch(value);
           },
           onClearSearch: () {
+            _searchRequest++;
+            _searchService?.dispose();
+            _searchService = null;
             setState(() {
               _searchQuery = '';
               _searchController.clear();
               _hasSearched = false;
               _hasReceivedStart = false;
               _searchResults.clear();
+              _resultKeys.clear();
+              _isSearchingEmby = false;
+              _embySearchError = null;
               _searchError = null;
               _searchProgress = null;
-              _searchService.stopSearch();
             });
           },
           onHomeTap: () {
@@ -1071,6 +1113,14 @@ class _SearchScreenState extends State<SearchScreen>
             ],
           ),
         ),
+        if (_isSearchingEmby || _embySearchError != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(22, 6, 16, 0),
+            child: Text(
+              _embySearchError ?? '正在搜索 Emby…',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
         // 根据搜索状态显示不同内容
         if (_hasSearched && _searchResults.isEmpty)
           Expanded(
@@ -1101,21 +1151,7 @@ class _SearchScreenState extends State<SearchScreen>
                           themeService: themeService,
                           onVideoTap: _onVideoTap,
                           onGlobalMenuAction: _onGlobalMenuAction,
-                          onSourceSelected: (SearchResult result) {
-                            Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                    builder: (context) => PlayerScreen(
-                                          source: result.source,
-                                          id: result.id,
-                                          year: result.year,
-                                          title: result.title,
-                                          stitle: _searchQuery,
-                                          stype: result.episodes.length > 1
-                                              ? 'tv'
-                                              : 'movie',
-                                        )));
-                          },
+                          onSourceSelected: _openSearchResult,
                           hasReceivedStart: _hasReceivedStart,
                         )
                       : SearchResultsGrid(
@@ -1138,6 +1174,22 @@ class _SearchScreenState extends State<SearchScreen>
     _onGlobalMenuAction(videoInfo, VideoMenuAction.play);
   }
 
+  void _openSearchResult(SearchResult result) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => PlayerScreen(
+          source: result.source,
+          id: result.id,
+          year: result.year,
+          title: result.title,
+          stitle: _searchQuery,
+          stype: result.playbackType,
+        ),
+      ),
+    );
+  }
+
   String _getProgressText() {
     if (_searchProgress != null) {
       return '${_searchProgress!.completedSources}/${_searchProgress!.totalSources}';
@@ -1146,9 +1198,12 @@ class _SearchScreenState extends State<SearchScreen>
   }
 
   Widget _buildEmptyStateContent() {
-    final bool isSearchFinished = _hasReceivedStart &&
-        _searchProgress != null &&
-        _searchProgress!.completedSources >= _searchProgress!.totalSources;
+    final progress = _searchProgress;
+    final isSearchFinished = !_isSearchingEmby &&
+        (_searchError != null ||
+            (progress != null &&
+                (progress.isComplete ||
+                    progress.completedSources >= progress.totalSources)));
 
     if (isSearchFinished) {
       // 未找到结果
@@ -1217,6 +1272,15 @@ class _SearchScreenState extends State<SearchScreen>
     switch (action) {
       case VideoMenuAction.play:
         if (_useAggregatedView) {
+          final group = _filteredSearchResults.where(
+            (result) =>
+                AggregatedSearchResult.generateKey(result) == videoInfo.id,
+          );
+          if (group.isNotEmpty &&
+              group.every((result) => EmbyService.isSource(result.source))) {
+            _openSearchResult(group.first);
+            break;
+          }
           // 聚合卡片，只传递title和stitle，并从id中解析stype
           final parts = videoInfo.id.split('_');
           final type = parts.length > 2 ? parts.last : null;
